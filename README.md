@@ -1,5 +1,7 @@
 # PaymentsIyzico
 
+> **Documentation:** [docs.totoglu.com/payments/driver-iyzico/](https://docs.totoglu.com/payments/driver-iyzico/)
+
 Official iyzico gateway driver module for `Payments`, providing direct card charges, 3D Secure and Checkout Form handoffs, BIN installment queries, `/cardstorage/card` saved card tokenization, recurring subscriptions, B2B `billingAddress`/`taxId` mapping, marketplace splits (`subMerchantKey` / `subMerchantPrice`), sub-merchant onboarding (`/onboarding/submerchant`), item payout approval (`/payment/iyzipos/item/approve`), transaction status reconciliation, commission fee/net extraction, largest-remainder basket parity calibration, `IYZWSv2` request signing, and `X-IYZ-SIGNATURE-V3` webhook verification.
 
 ---
