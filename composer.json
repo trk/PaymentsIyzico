@@ -1,0 +1,44 @@
+{
+	"name": "trk/processwire-payments-iyzico",
+	"description": "iyzico REST v2 payment gateway driver for Payments supporting direct card, 3DS, hosted checkout form, BIN installments, card storage, subscriptions, and X-IYZ-SIGNATURE-V3 webhooks.",
+	"type": "pw-module",
+	"license": "MIT",
+	"keywords": [
+		"processwire",
+		"totoglu",
+		"payments",
+		"payments-iyzico",
+		"iyzico",
+		"3ds",
+		"installments",
+		"subscriptions",
+		"webhooks"
+	],
+	"homepage": "https://github.com/trk/PaymentsIyzico",
+	"authors": [
+		{
+			"name": "Iskender TOTOGLU",
+			"email": "iskender@totoglu.com",
+			"homepage": "https://totoglu.com/"
+		}
+	],
+	"require": {
+		"php": ">=8.4",
+		"trk/processwire-currency": "^1.0",
+		"trk/processwire-payments": "^1.0"
+	},
+	"autoload": {
+		"psr-4": {
+			"Totoglu\\PaymentsIyzico\\": "src/"
+		}
+	},
+	"config": {
+		"process-timeout": 0,
+		"sort-packages": true,
+		"allow-plugins": {
+			"hari/pw-module": true
+		}
+	},
+	"minimum-stability": "dev",
+	"prefer-stable": true
+}

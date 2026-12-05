@@ -1,0 +1,11 @@
+{
+  "label": "PaymentsIyzico",
+  "tablePolicies": {},
+  "tableJsonSecretFields": [],
+  "warnings": [
+    {
+      "severity": "info",
+      "message": "PaymentsIyzico stores gateway credentials inside Payments encrypted gateway entries (credentials_json)."
+    }
+  ]
+}
