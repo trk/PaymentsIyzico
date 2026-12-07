@@ -103,9 +103,12 @@ final class IyzicoAuthSigner
 	 *
 	 * @param array<string, mixed> $payload
 	 */
-	public static function computeWebhookSignature(string $secretKey, array $payload): string
-	{
-		$keyString = self::buildWebhookSignatureInput($secretKey, $payload);
+	public static function computeWebhookSignature(
+		string $secretKey,
+		array $payload,
+		string $fallbackMerchantId = '',
+	): string {
+		$keyString = self::buildWebhookSignatureInput($secretKey, $payload, $fallbackMerchantId);
 
 		return hash_hmac('sha256', $keyString, trim($secretKey));
 	}
@@ -115,15 +118,19 @@ final class IyzicoAuthSigner
 	 *
 	 * @param array<string, mixed> $payload
 	 */
-	public static function verifyWebhookSignature(string $secretKey, string $signatureHeader, array $payload): bool
-	{
+	public static function verifyWebhookSignature(
+		string $secretKey,
+		string $signatureHeader,
+		array $payload,
+		string $fallbackMerchantId = '',
+	): bool {
 		$cleanSecret = trim($secretKey);
 		$cleanSig = strtolower(trim($signatureHeader));
 		if ($cleanSecret === '' || $cleanSig === '' || self::hasNonScalarSignatureField($payload)) {
 			return false;
 		}
 
-		$expected = self::computeWebhookSignature($cleanSecret, $payload);
+		$expected = self::computeWebhookSignature($cleanSecret, $payload, $fallbackMerchantId);
 
 		return hash_equals($expected, $cleanSig);
 	}
@@ -149,12 +156,18 @@ final class IyzicoAuthSigner
 	 *
 	 * @param array<string, mixed> $payload
 	 */
-	public static function buildWebhookSignatureInput(string $secretKey, array $payload): string
-	{
+	public static function buildWebhookSignatureInput(
+		string $secretKey,
+		array $payload,
+		string $fallbackMerchantId = '',
+	): string {
 		$cleanSecret = trim($secretKey);
 
 		if (self::isSubscriptionWebhookPayload($payload)) {
 			$merchantId = self::scalarField($payload, 'merchantId');
+			if ($merchantId === '' && trim($fallbackMerchantId) !== '') {
+				$merchantId = trim($fallbackMerchantId);
+			}
 			$eventType = self::scalarField($payload, 'eventType', 'iyziEventType');
 			$subscriptionRef = self::scalarField($payload, 'subscriptionReferenceCode');
 			$orderRef = self::scalarField($payload, 'orderReferenceCode');

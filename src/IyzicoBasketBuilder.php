@@ -510,11 +510,15 @@ final class IyzicoBasketBuilder
 				$itemMinor = $item['price_minor'];
 			} else {
 				$rawPrice = $item['price'] ?? null;
-				if (!is_string($rawPrice) && !is_int($rawPrice) && !is_float($rawPrice)) {
+				if ((!is_string($rawPrice) && !is_int($rawPrice) && !is_float($rawPrice)) || (is_string($rawPrice) && trim($rawPrice) === '')) {
 					throw new WireException("iyzico basket item #{$idx} is missing a valid price.");
 				}
-				$fixed = DecimalMath::toFixed($rawPrice, $paidTotal->minorUnits, RoundingMode::HalfUp);
-				$itemMinor = Money::fromMajor($fixed, $paidTotal->currency, $paidTotal->minorUnits)->amountMinor;
+				try {
+					$fixed = DecimalMath::toFixed($rawPrice, $paidTotal->minorUnits, RoundingMode::HalfUp);
+					$itemMinor = Money::fromMajor($fixed, $paidTotal->currency, $paidTotal->minorUnits)->amountMinor;
+				} catch (\InvalidArgumentException|\OverflowException $e) {
+					throw new WireException("iyzico basket item #{$idx} has an invalid price: " . $e->getMessage(), 0, $e);
+				}
 			}
 
 			if ($itemMinor <= 0) {
@@ -576,8 +580,12 @@ final class IyzicoBasketBuilder
 			$subMerchantPrice = '';
 			if (isset($raw['subMerchantPrice']) || isset($raw['sub_merchant_price'])) {
 				$rawSubPrice = $raw['subMerchantPrice'] ?? $raw['sub_merchant_price'];
-				if (is_string($rawSubPrice) || is_int($rawSubPrice) || is_float($rawSubPrice)) {
-					$subMerchantPrice = DecimalMath::toFixed($rawSubPrice, $paidTotal->minorUnits, RoundingMode::HalfUp);
+				if ((is_string($rawSubPrice) && trim($rawSubPrice) !== '') || is_int($rawSubPrice) || is_float($rawSubPrice)) {
+					try {
+						$subMerchantPrice = DecimalMath::toFixed($rawSubPrice, $paidTotal->minorUnits, RoundingMode::HalfUp);
+					} catch (\InvalidArgumentException|\OverflowException) {
+						$subMerchantPrice = '';
+					}
 				}
 			}
 
@@ -617,9 +625,13 @@ final class IyzicoBasketBuilder
 		}
 
 		$rawMajor = $raw['price'] ?? $raw['total'] ?? $raw['unit_price'] ?? null;
-		if (is_string($rawMajor) || is_int($rawMajor) || is_float($rawMajor)) {
-			$fixed = DecimalMath::toFixed($rawMajor, $paidTotal->minorUnits, RoundingMode::HalfUp);
-			$baseMinor = Money::fromMajor($fixed, $paidTotal->currency, $paidTotal->minorUnits)->amountMinor;
+		if ((is_string($rawMajor) && trim($rawMajor) !== '') || is_int($rawMajor) || is_float($rawMajor)) {
+			try {
+				$fixed = DecimalMath::toFixed($rawMajor, $paidTotal->minorUnits, RoundingMode::HalfUp);
+				$baseMinor = Money::fromMajor($fixed, $paidTotal->currency, $paidTotal->minorUnits)->amountMinor;
+			} catch (\InvalidArgumentException|\OverflowException) {
+				return 0;
+			}
 
 			return array_key_exists('unit_price', $raw) && !array_key_exists('price', $raw) && !array_key_exists('total', $raw)
 				? $baseMinor * $qty

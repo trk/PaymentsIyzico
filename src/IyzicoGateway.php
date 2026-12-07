@@ -26,6 +26,7 @@ use Totoglu\Payments\Domain\PaymentSourceRecord;
 use Totoglu\Payments\Domain\TransactionOutcome;
 use Totoglu\Payments\Domain\TransactionRecord;
 use Totoglu\Payments\Domain\TransactionStatus;
+use Totoglu\Payments\Domain\TransactionType;
 use Totoglu\Payments\Domain\WebhookEvent;
 use Totoglu\Payments\Http\WireHttpTransport;
 
@@ -159,6 +160,12 @@ final class IyzicoGateway extends Wire implements
 				'max' => 86400,
 				'columnWidth' => 50,
 			],
+			[
+				'name' => 'merchant_id',
+				'type' => 'text',
+				'label' => 'Merchant ID (Optional)',
+				'columnWidth' => 50,
+			],
 		];
 	}
 
@@ -241,20 +248,39 @@ final class IyzicoGateway extends Wire implements
 			throw new WireException('iyzico refund amount cannot exceed settled transaction amount.');
 		}
 
-		$items = $this->extractRefundableItems($paidTx->responseData, $refundAmount->currency, $refundAmount->minorUnits);
-		if ($items === []) {
-			throw new WireException('Cannot issue iyzico refund: missing paymentTransactionId in transaction responseData.');
-		}
-
 		[$apiKey, $secretKey, $baseUrl, $locale] = $this->resolveConfig($gatewayConfig);
 		$client = $this->client();
 		$clientIp = $this->resolveClientIp();
 		$cleanReason = trim($reason);
+		$paymentId = trim((string) ($paidTx->responseData['paymentId'] ?? $paidTx->externalReference));
+
+		$items = $this->extractRefundableItems($paidTx->responseData, $refundAmount->currency, $refundAmount->minorUnits);
+		if ($items === []) {
+			[$items, $hydratedPaymentId] = $this->hydrateRefundableItemsFromGateway(
+				$paidTx,
+				$refundAmount,
+				$client,
+				$baseUrl,
+				$apiKey,
+				$secretKey,
+				$locale,
+			);
+			if ($hydratedPaymentId !== '') {
+				$paymentId = $hydratedPaymentId;
+			}
+		}
+		if ($items === []) {
+			throw new WireException('Cannot issue iyzico refund: missing paymentTransactionId in transaction responseData.');
+		}
+
+		$items = $this->subtractPreviouslyRefundedItems($paidTx, $items, $refundAmount);
+		if ($items === []) {
+			throw new WireException('Refund amount exceeds sum of available iyzico itemTransactions.');
+		}
 
 		$allocations = $this->allocateRefundAcrossItems($items, $refundAmount);
 		$refundResults = [];
 		$lastExtRef = '';
-		$paymentId = trim((string) ($paidTx->responseData['paymentId'] ?? $paidTx->externalReference));
 
 		foreach ($allocations as $idx => $part) {
 			$partMoney = Money::fromMinor($part['amount_minor'], $refundAmount->currency, $refundAmount->minorUnits);
@@ -449,12 +475,28 @@ final class IyzicoGateway extends Wire implements
 				}
 				$count = max(1, (int) ($row['installmentNumber'] ?? 1));
 				$rawTotal = $row['totalPrice'] ?? $row['paidPrice'] ?? $amount->toMajorString();
-				$totalMoney = $this->moneyFromApiScalar($rawTotal, $amount->currency, $amount->minorUnits);
+				if (!is_string($rawTotal) && !is_int($rawTotal) && !is_float($rawTotal)) {
+					continue;
+				}
+				if (is_string($rawTotal) && trim($rawTotal) === '') {
+					continue;
+				}
+				try {
+					$totalMoney = $this->moneyFromApiScalar($rawTotal, $amount->currency, $amount->minorUnits);
+				} catch (\InvalidArgumentException|\OverflowException) {
+					continue;
+				}
 
 				$rawInst = $row['installmentPrice'] ?? null;
-				if (is_string($rawInst) || is_int($rawInst) || is_float($rawInst)) {
-					$instMoney = $this->moneyFromApiScalar($rawInst, $amount->currency, $amount->minorUnits);
-				} else {
+				$instMoney = null;
+				if ((is_string($rawInst) && trim($rawInst) !== '') || is_int($rawInst) || is_float($rawInst)) {
+					try {
+						$instMoney = $this->moneyFromApiScalar($rawInst, $amount->currency, $amount->minorUnits);
+					} catch (\InvalidArgumentException|\OverflowException) {
+						$instMoney = null;
+					}
+				}
+				if (!$instMoney instanceof Money) {
 					$parts = $totalMoney->allocate(array_fill(0, $count, 1));
 					$instMoney = $parts[0];
 				}
@@ -768,25 +810,66 @@ final class IyzicoGateway extends Wire implements
 	public function createSubscription(array $payload, array $gatewayConfig): array
 	{
 		[$apiKey, $secretKey, $baseUrl, $locale] = $this->resolveConfig($gatewayConfig);
+		$metadata = is_array($payload['metadata'] ?? null) ? $payload['metadata'] : [];
 
-		$planRef = trim((string) ($payload['plan_ref'] ?? $payload['pricing_plan_reference_code'] ?? $payload['pricingPlanReferenceCode'] ?? ''));
+		$planRef = trim((string) ($payload['plan_ref'] ?? $payload['pricing_plan_reference_code'] ?? $payload['pricingPlanReferenceCode'] ?? $metadata['plan_ref'] ?? $metadata['pricingPlanReferenceCode'] ?? ''));
 		if ($planRef === '') {
 			throw new WireException('iyzico subscription requires plan_ref (pricingPlanReferenceCode).');
 		}
 
-		$checkoutMode = strtolower(trim((string) ($payload['checkout_mode'] ?? '')));
+		$checkoutMode = strtolower(trim((string) ($payload['checkout_mode'] ?? $metadata['checkout_mode'] ?? '')));
 		$rawCard = is_array($payload['payment_card'] ?? null)
 			? $payload['payment_card']
 			: (is_array($payload['card_data'] ?? null)
 				? $payload['card_data']
-				: (is_array($payload['cardData'] ?? null) ? $payload['cardData'] : []));
+				: (is_array($payload['cardData'] ?? null)
+					? $payload['cardData']
+					: (is_array($metadata['payment_card'] ?? null)
+						? $metadata['payment_card']
+						: (is_array($metadata['card_data'] ?? null)
+							? $metadata['card_data']
+							: (is_array($metadata['cardData'] ?? null) ? $metadata['cardData'] : [])))));
+
+		$sourceMeta = is_array($payload['payment_source_meta'] ?? null) ? $payload['payment_source_meta'] : [];
+		$sourceToken = trim((string) ($payload['payment_source_token'] ?? $metadata['payment_source_token'] ?? ''));
+		$cardUserKey = trim((string) (
+			$payload['card_user_key']
+			?? $payload['cardUserKey']
+			?? $sourceMeta['card_user_key']
+			?? $sourceMeta['cardUserKey']
+			?? $metadata['card_user_key']
+			?? $metadata['cardUserKey']
+			?? ''
+		));
+
+		$paymentSourceId = trim((string) ($payload['payment_source_id'] ?? ''));
+		if ($paymentSourceId !== '' && ($sourceToken === '' || $cardUserKey === '') && $this->wire() instanceof ProcessWire) {
+			$payments = Payments::instance($this);
+			if ($payments instanceof Payments) {
+				$ownerContactId = isset($payload['contact_id']) && is_string($payload['contact_id']) && trim($payload['contact_id']) !== ''
+					? trim($payload['contact_id'])
+					: null;
+				$ownerUserId = max(0, (int) ($payload['user_id'] ?? 0));
+				if ($ownerContactId !== null || $ownerUserId > 0) {
+					$source = $payments->sources()->getOwnedSource($paymentSourceId, $ownerContactId, $ownerUserId);
+					if ($source instanceof PaymentSourceRecord && $source->driverKey === 'iyzico') {
+						if ($sourceToken === '') {
+							$sourceToken = trim($source->token);
+						}
+						if ($cardUserKey === '') {
+							$cardUserKey = trim((string) ($source->meta['card_user_key'] ?? $source->meta['cardUserKey'] ?? ''));
+						}
+					}
+				}
+			}
+		}
 
 		$useCheckoutForm = $checkoutMode === 'checkout_form'
 			|| $checkoutMode === 'hosted'
-			|| ($rawCard === [] && trim((string) ($payload['payment_source_token'] ?? '')) === '');
+			|| ($rawCard === [] && $sourceToken === '');
 
-		$conversationId = trim((string) ($payload['conversation_id'] ?? ('sub_' . bin2hex(random_bytes(6)))));
-		$initialStatus = strtoupper(trim((string) ($payload['initial_status'] ?? 'ACTIVE')));
+		$conversationId = trim((string) ($payload['conversation_id'] ?? $metadata['conversation_id'] ?? ('sub_' . bin2hex(random_bytes(6)))));
+		$initialStatus = strtoupper(trim((string) ($payload['initial_status'] ?? $metadata['initial_status'] ?? 'ACTIVE')));
 		if (!in_array($initialStatus, ['ACTIVE', 'PENDING'], true)) {
 			$initialStatus = 'ACTIVE';
 		}
@@ -794,9 +877,17 @@ final class IyzicoGateway extends Wire implements
 		$customerBlock = $this->buildSubscriptionCustomer($payload);
 
 		if ($useCheckoutForm) {
-			$callbackUrl = trim((string) ($payload['callback_url'] ?? $payload['return_url'] ?? ''));
+			$rawCallback = '';
+			foreach ([$payload['callback_url'] ?? null, $payload['return_url'] ?? null, $metadata['callback_url'] ?? null, $metadata['return_url'] ?? null] as $candUrl) {
+				$trimmedCand = is_scalar($candUrl) ? trim((string) $candUrl) : '';
+				if ($trimmedCand !== '') {
+					$rawCallback = $trimmedCand;
+					break;
+				}
+			}
+			$callbackUrl = $this->normalizeAbsoluteUrl($rawCallback);
 			if ($callbackUrl === '') {
-				throw new WireException('iyzico subscription checkout form requires callback_url or return_url.');
+				throw new WireException('iyzico subscription checkout form requires a valid HTTP(S) callback_url or return_url.');
 			}
 
 			$body = [
@@ -815,13 +906,16 @@ final class IyzicoGateway extends Wire implements
 
 			$token = trim((string) ($response['token'] ?? ''));
 			$data = is_array($response['data'] ?? null) ? $response['data'] : $response;
+			$paymentPageUrl = self::sanitizePaymentPageUrl($response['paymentPageUrl'] ?? '');
 
 			return [
 				'subscriptionId' => trim((string) ($data['referenceCode'] ?? $token)),
 				'status' => 'incomplete',
 				'planRef' => $planRef,
 				'checkoutToken' => $token,
-				'paymentPageUrl' => self::sanitizePaymentPageUrl($response['paymentPageUrl'] ?? ''),
+				'checkout_reference' => $token,
+				'paymentPageUrl' => $paymentPageUrl,
+				'redirectUrl' => $paymentPageUrl,
 				'checkoutFormContent' => (string) ($response['checkoutFormContent'] ?? ''),
 				'raw' => $response,
 			];
@@ -829,8 +923,8 @@ final class IyzicoGateway extends Wire implements
 
 		$paymentCard = $this->buildPaymentCardBlock(
 			$rawCard,
-			trim((string) ($payload['payment_source_token'] ?? '')),
-			trim((string) ($payload['card_user_key'] ?? '')),
+			$sourceToken,
+			$cardUserKey,
 			trim((string) ($customerBlock['name'] . ' ' . $customerBlock['surname']))
 		);
 
@@ -891,10 +985,14 @@ final class IyzicoGateway extends Wire implements
 			throw new WireException(IyzicoHttpClient::extractErrorMessage($response, 'iyzico subscription upgrade failed.'));
 		}
 
+		$data = is_array($response['data'] ?? null) ? $response['data'] : $response;
+
 		return [
-			'subscriptionId' => $subRef,
-			'planRef' => $planRef,
-			'status' => 'active',
+			'subscriptionId' => trim((string) ($data['referenceCode'] ?? $subRef)) ?: $subRef,
+			'planRef' => trim((string) ($data['pricingPlanReferenceCode'] ?? $planRef)) ?: $planRef,
+			'status' => $this->mapIyzicoSubscriptionStatus((string) ($data['subscriptionStatus'] ?? 'ACTIVE')),
+			'currentPeriodStart' => $this->normalizeTimestamp($data['startDate'] ?? null),
+			'currentPeriodEnd' => $this->normalizeTimestamp($data['endDate'] ?? null),
 			'raw' => $response,
 		];
 	}
@@ -932,7 +1030,15 @@ final class IyzicoGateway extends Wire implements
 			throw new WireException('iyzico cancelSubscription requires subscriptionExternalId.');
 		}
 
-		unset($immediately);
+		if (!$immediately) {
+			return [
+				'subscriptionId' => $subRef,
+				'status' => 'active',
+				'cancelAtPeriodEnd' => true,
+				'deferred' => true,
+			];
+		}
+
 		[$apiKey, $secretKey, $baseUrl, $locale] = $this->resolveConfig($gatewayConfig);
 		$path = '/v2/subscription/subscriptions/' . rawurlencode($subRef) . '/cancel';
 
@@ -960,7 +1066,27 @@ final class IyzicoGateway extends Wire implements
 	 */
 	public function reactivateSubscription(string $subscriptionExternalId, array $gatewayConfig): array
 	{
-		return $this->activateSubscription($subscriptionExternalId, $gatewayConfig);
+		$subRef = trim($subscriptionExternalId);
+		if ($subRef === '') {
+			throw new WireException('iyzico subscription reactivation requires subscriptionExternalId.');
+		}
+
+		$details = $this->getSubscriptionDetails($subRef, $gatewayConfig);
+		$rawData = is_array($details['raw']['data'] ?? null) ? $details['raw']['data'] : [];
+		$rawRemoteStatus = strtoupper(trim((string) ($rawData['subscriptionStatus'] ?? '')));
+		if ($rawRemoteStatus === 'ACTIVE') {
+			return [
+				'subscriptionId' => $subRef,
+				'status' => 'active',
+				'cancelAtPeriodEnd' => false,
+				'raw' => $details['raw'] ?? [],
+			];
+		}
+		if ($rawRemoteStatus === 'PENDING') {
+			return $this->activateSubscription($subRef, $gatewayConfig);
+		}
+
+		throw new WireException("iyzico subscription '{$subRef}' cannot be reactivated from status '{$rawRemoteStatus}'.");
 	}
 
 	/**
@@ -972,7 +1098,7 @@ final class IyzicoGateway extends Wire implements
 	public function customerPortalUrl(string $customerExternalId, string $returnUrl, array $gatewayConfig): string
 	{
 		$custRef = trim($customerExternalId);
-		$cleanReturn = trim($returnUrl);
+		$cleanReturn = $this->normalizeAbsoluteUrl(trim($returnUrl));
 		if ($custRef === '') {
 			throw new WireException('iyzico customerPortalUrl requires customerExternalId.');
 		}
@@ -1076,7 +1202,8 @@ final class IyzicoGateway extends Wire implements
 			throw new WireException('iyzico webhook payload must decode to a JSON object.');
 		}
 
-		if (!IyzicoAuthSigner::verifyWebhookSignature($secretKey, $signatureHeader, $decoded)) {
+		$fallbackMerchantId = trim((string) ($gatewayConfig['merchant_id'] ?? ''));
+		if (!IyzicoAuthSigner::verifyWebhookSignature($secretKey, $signatureHeader, $decoded, $fallbackMerchantId)) {
 			throw new WireException('Invalid X-IYZ-SIGNATURE-V3 webhook signature.');
 		}
 
@@ -1092,7 +1219,7 @@ final class IyzicoGateway extends Wire implements
 		}
 
 		if (IyzicoAuthSigner::isSubscriptionWebhookPayload($decoded)) {
-			return $this->parseSubscriptionWebhook($decoded);
+			return $this->parseSubscriptionWebhook($decoded, $fallbackMerchantId);
 		}
 
 		$paymentId = trim(self::scalarFromArray($decoded, 'paymentId', 'iyziPaymentId'));
@@ -1105,12 +1232,23 @@ final class IyzicoGateway extends Wire implements
 		$rawStatus = trim(self::scalarFromArray($decoded, 'status'));
 
 		// Derive externalEventId deterministically from the HMAC-signed fields so unsigned fields cannot bypass deduplication.
-		$signedBasis = IyzicoAuthSigner::buildWebhookSignatureInput('', $decoded);
+		$signedBasis = IyzicoAuthSigner::buildWebhookSignatureInput('', $decoded, $fallbackMerchantId);
 		$externalEventId = 'iyz_' . substr(hash('sha256', $signedBasis), 0, 48);
 
-		$txExtRef = $paymentId !== '' ? $paymentId : ($token !== '' ? $token : null);
+		$txExtRef = $token !== '' ? $token : ($paymentId !== '' ? $paymentId : null);
 		$txHash = preg_match('/^[a-f0-9]{64}$/i', $conversationId) === 1 ? strtolower($conversationId) : null;
 		$mappedStatus = $this->mapIyzicoWebhookTxStatus($eventType, $rawStatus);
+
+		if ($paymentId !== '') {
+			$settlementMeta = [
+				'paymentId' => $paymentId,
+				'external_reference' => $paymentId,
+			];
+			if ($token !== '') {
+				$settlementMeta['checkout_reference'] = $token;
+			}
+			$decoded['_settlement_meta'] = $settlementMeta;
+		}
 
 		return new WebhookEvent(
 			externalEventId: $externalEventId,
@@ -1156,7 +1294,7 @@ final class IyzicoGateway extends Wire implements
 			|| !empty($request->metadata['use_checkout_form'])
 			|| !$hasCardOrToken;
 
-		$callbackUrl = trim((string) ($request->metadata['callback_url'] ?? $request->returnUrl));
+		$callbackUrl = $this->normalizeAbsoluteUrl(trim((string) ($request->metadata['callback_url'] ?? $request->returnUrl)));
 
 		if ($useCheckoutForm) {
 			if ($callbackUrl === '') {
@@ -1558,7 +1696,11 @@ final class IyzicoGateway extends Wire implements
 		$itemTransactions = $this->normalizeItemTransactions($response);
 		$primaryTxId = $itemTransactions !== [] ? $itemTransactions[0]['paymentTransactionId'] : '';
 
-		if ($apiStatus !== 'success' || $paymentStatus !== 'SUCCESS') {
+		$isPaymentSucceeded = $apiStatus === 'success' && (
+			$paymentStatus === 'SUCCESS'
+			|| ($mode === '3ds' && $paymentStatus === '')
+		);
+		if (!$isPaymentSucceeded) {
 			$pendingStatuses = [
 				'',
 				'INIT_THREEDS',
@@ -1723,6 +1865,7 @@ final class IyzicoGateway extends Wire implements
 		}
 		if ($conversationId !== '') {
 			$payload['conversationId'] = $conversationId;
+			$payload['paymentConversationId'] = $conversationId;
 		}
 
 		$response = $this->client()->request('POST', $baseUrl, '/payment/detail', $payload, $apiKey, $secretKey);
@@ -1807,7 +1950,7 @@ final class IyzicoGateway extends Wire implements
 	/**
 	 * @param array<string, mixed> $decoded
 	 */
-	private function parseSubscriptionWebhook(array $decoded): WebhookEvent
+	private function parseSubscriptionWebhook(array $decoded, string $fallbackMerchantId = ''): WebhookEvent
 	{
 		$eventType = trim(self::scalarFromArray($decoded, 'eventType', 'iyziEventType'));
 		if ($eventType === '') {
@@ -1820,18 +1963,23 @@ final class IyzicoGateway extends Wire implements
 
 		[$subStatus, $eventKind, $txStatus] = $this->mapSubscriptionWebhookState($eventType, $rawStatus);
 
-		$currency = 'TRY';
+		$explicitCurrency = '';
 		if (isset($decoded['currency']) && is_string($decoded['currency']) && preg_match('/^[A-Za-z]{3}$/', trim($decoded['currency'])) === 1) {
-			$currency = Money::normalizeCurrencyCode($decoded['currency']);
+			$explicitCurrency = Money::normalizeCurrencyCode($decoded['currency']);
 		}
+		$parseCurrency = $explicitCurrency !== '' ? $explicitCurrency : 'TRY';
 
 		$amountMinor = 0;
 		if (isset($decoded['amount_minor'])) {
 			$amountMinor = max(0, (int) $decoded['amount_minor']);
 		} elseif (isset($decoded['paidPrice']) || isset($decoded['price'])) {
 			$rawAmt = $decoded['paidPrice'] ?? $decoded['price'];
-			if (is_string($rawAmt) || is_int($rawAmt) || is_float($rawAmt)) {
-				$amountMinor = max(0, $this->moneyFromApiScalar($rawAmt, $currency, Money::zero($currency)->minorUnits)->amountMinor);
+			if ((is_string($rawAmt) && trim($rawAmt) !== '') || is_int($rawAmt) || is_float($rawAmt)) {
+				try {
+					$amountMinor = max(0, $this->moneyFromApiScalar($rawAmt, $parseCurrency, Money::zero($parseCurrency)->minorUnits)->amountMinor);
+				} catch (\InvalidArgumentException|\OverflowException) {
+					$amountMinor = 0;
+				}
 			}
 		}
 
@@ -1843,17 +1991,17 @@ final class IyzicoGateway extends Wire implements
 			'current_period_start' => $this->normalizeTimestamp($decoded['current_period_start'] ?? $decoded['startDate'] ?? null),
 			'current_period_end' => $this->normalizeTimestamp($decoded['current_period_end'] ?? $decoded['endDate'] ?? null),
 			'trial_ends_at' => $this->normalizeTimestamp($decoded['trial_ends_at'] ?? $decoded['trialEndDate'] ?? null),
-			'cancel_at_period_end' => !empty($decoded['delayedCancellation']),
+			'cancel_at_period_end' => array_key_exists('delayedCancellation', $decoded) ? (bool) $decoded['delayedCancellation'] : null,
 			'invoice_id' => $orderRef,
 			'invoice_number' => '',
 			'invoice_pdf_url' => '',
 			'amount_minor' => $amountMinor,
 			'tax_minor' => 0,
-			'currency' => $currency,
+			'currency' => $explicitCurrency,
 			'event_kind' => $eventKind,
 		];
 
-		$signedBasis = IyzicoAuthSigner::buildWebhookSignatureInput('', $decoded);
+		$signedBasis = IyzicoAuthSigner::buildWebhookSignatureInput('', $decoded, $fallbackMerchantId);
 		$externalEventId = 'iyz_sub_' . substr(hash('sha256', $signedBasis), 0, 48);
 
 		return new WebhookEvent(
@@ -2001,9 +2149,12 @@ final class IyzicoGateway extends Wire implements
 
 	private function resolveCardUserKey(PaymentIntentRequest $request): string
 	{
+		$sourceMeta = is_array($request->metadata['_payment_source_meta'] ?? null) ? $request->metadata['_payment_source_meta'] : [];
 		$direct = trim((string) (
 			$request->metadata['card_user_key']
 			?? $request->metadata['cardUserKey']
+			?? $sourceMeta['card_user_key']
+			?? $sourceMeta['cardUserKey']
 			?? $request->cardData['card_user_key']
 			?? $request->cardData['cardUserKey']
 			?? ''
@@ -2012,11 +2163,11 @@ final class IyzicoGateway extends Wire implements
 			return $direct;
 		}
 
-		if ($request->paymentSourceId !== null && $request->paymentSourceId !== '') {
+		if ($request->paymentSourceId !== null && $request->paymentSourceId !== '' && ($request->contactId !== null || $request->userId > 0) && $this->wire() instanceof ProcessWire) {
 			$payments = Payments::instance($this);
 			if ($payments instanceof Payments) {
-				$source = $payments->tables()->findSourceById($request->paymentSourceId);
-				if ($source instanceof PaymentSourceRecord) {
+				$source = $payments->sources()->getOwnedSource($request->paymentSourceId, $request->contactId, $request->userId);
+				if ($source instanceof PaymentSourceRecord && $source->driverKey === 'iyzico') {
 					$fromMeta = trim((string) ($source->meta['card_user_key'] ?? $source->meta['cardUserKey'] ?? ''));
 					if ($fromMeta !== '') {
 						return $fromMeta;
@@ -2147,15 +2298,18 @@ final class IyzicoGateway extends Wire implements
 	 */
 	private function buildSubscriptionCustomer(array $payload): array
 	{
-		$rawCustomer = is_array($payload['customer'] ?? null) ? $payload['customer'] : [];
-		$fullName = trim((string) ($rawCustomer['fullName'] ?? $payload['customer_name'] ?? 'Subscriber User'));
+		$metadata = is_array($payload['metadata'] ?? null) ? $payload['metadata'] : [];
+		$rawCustomer = is_array($payload['customer'] ?? null)
+			? $payload['customer']
+			: (is_array($metadata['customer'] ?? null) ? $metadata['customer'] : []);
+		$fullName = trim((string) ($rawCustomer['fullName'] ?? $payload['customer_name'] ?? $metadata['customer_name'] ?? 'Subscriber User'));
 		[$firstName, $lastName] = $this->splitName($fullName);
 
-		$email = trim((string) ($rawCustomer['email'] ?? $payload['customer_email'] ?? 'subscriber@example.com'));
-		$city = trim((string) ($rawCustomer['city'] ?? $payload['city'] ?? 'Istanbul'));
-		$country = trim((string) ($rawCustomer['country'] ?? $payload['country'] ?? 'Turkey'));
-		$address = trim((string) ($rawCustomer['address'] ?? $payload['address'] ?? 'Address'));
-		$zipCode = trim((string) ($rawCustomer['zipCode'] ?? $payload['zip_code'] ?? '34000'));
+		$email = trim((string) ($rawCustomer['email'] ?? $payload['customer_email'] ?? $metadata['customer_email'] ?? 'subscriber@example.com'));
+		$city = trim((string) ($rawCustomer['city'] ?? $payload['city'] ?? $metadata['city'] ?? 'Istanbul'));
+		$country = trim((string) ($rawCustomer['country'] ?? $payload['country'] ?? $metadata['country'] ?? 'Turkey'));
+		$address = trim((string) ($rawCustomer['address'] ?? $payload['address'] ?? $metadata['address'] ?? 'Address'));
+		$zipCode = trim((string) ($rawCustomer['zipCode'] ?? $payload['zip_code'] ?? $metadata['zip_code'] ?? '34000'));
 		$contactName = trim((string) ($rawCustomer['name'] ?? $firstName)) . ' ' . trim((string) ($rawCustomer['surname'] ?? $lastName));
 
 		$billing = is_array($rawCustomer['billingAddress'] ?? null) ? $rawCustomer['billingAddress'] : [
@@ -2170,12 +2324,196 @@ final class IyzicoGateway extends Wire implements
 		return [
 			'name' => trim((string) ($rawCustomer['name'] ?? $firstName)) ?: 'Subscriber',
 			'surname' => trim((string) ($rawCustomer['surname'] ?? $lastName)) ?: 'User',
-			'identityNumber' => trim((string) ($rawCustomer['identityNumber'] ?? $payload['identity_number'] ?? '11111111111')),
+			'identityNumber' => trim((string) ($rawCustomer['identityNumber'] ?? $payload['identity_number'] ?? $metadata['identity_number'] ?? '11111111111')),
 			'email' => $email,
-			'gsmNumber' => trim((string) ($rawCustomer['gsmNumber'] ?? $payload['gsm_number'] ?? '+905555555555')),
+			'gsmNumber' => trim((string) ($rawCustomer['gsmNumber'] ?? $payload['gsm_number'] ?? $metadata['gsm_number'] ?? $metadata['phone'] ?? '+905555555555')),
 			'billingAddress' => $billing,
 			'shippingAddress' => $shipping,
 		];
+	}
+
+	private function normalizeAbsoluteUrl(string $url): string
+	{
+		$trimmed = trim($url);
+		if ($trimmed === '' || preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1) {
+			return '';
+		}
+		if (str_starts_with($trimmed, '//') || str_starts_with($trimmed, '/\\')) {
+			return '';
+		}
+		if (str_starts_with($trimmed, '/')) {
+			$root = $this->wire() instanceof ProcessWire
+				? rtrim((string) $this->wire()->config->urls->httpRoot, '/')
+				: '';
+			if ($root === '' || preg_match('#^https?://#i', $root) !== 1) {
+				$host = $this->wire() instanceof ProcessWire
+					? trim((string) $this->wire()->config->httpHost)
+					: '';
+				$root = 'https://' . ($host !== '' ? $host : 'localhost');
+			}
+			$trimmed = $root . $trimmed;
+		}
+
+		$parts = parse_url($trimmed);
+		$scheme = is_array($parts) ? strtolower((string) ($parts['scheme'] ?? '')) : '';
+		if (
+			!is_array($parts)
+			|| !in_array($scheme, ['https', 'http'], true)
+			|| trim((string) ($parts['host'] ?? '')) === ''
+			|| isset($parts['user'])
+			|| isset($parts['pass'])
+			|| filter_var($trimmed, FILTER_VALIDATE_URL) === false
+		) {
+			return '';
+		}
+
+		return $trimmed;
+	}
+
+	/**
+	 * Hydrate refundable itemTransactions from iyzico `/payment/detail` or Checkout Form detail
+	 * when the local transaction settled via webhook without item breakdown.
+	 *
+	 * @return array{0: list<array{paymentTransactionId: string, paid_minor: ?int}>, 1: string}
+	 */
+	private function hydrateRefundableItemsFromGateway(
+		TransactionRecord $paidTx,
+		Money $refundAmount,
+		IyzicoHttpClient $client,
+		string $baseUrl,
+		string $apiKey,
+		string $secretKey,
+		string $locale,
+	): array {
+		$checkoutToken = '';
+		foreach (['checkout_reference', 'checkout_token'] as $refKey) {
+			$cand = trim((string) ($paidTx->responseData[$refKey] ?? ''));
+			if ($cand !== '' && $cand !== '[REDACTED]') {
+				$checkoutToken = $cand;
+				break;
+			}
+		}
+		$paymentId = trim((string) ($paidTx->responseData['paymentId'] ?? ''));
+		if ($paymentId === '' && $paidTx->externalReference !== '' && $paidTx->externalReference !== $checkoutToken) {
+			$paymentId = trim($paidTx->externalReference);
+		}
+		$conversationId = trim((string) ($paidTx->responseData['conversationId'] ?? ($paidTx->hash !== '' ? $paidTx->hash : '')));
+
+		if ($paymentId !== '' || $conversationId !== '') {
+			$detailPayload = ['locale' => $locale];
+			if ($paymentId !== '') {
+				$detailPayload['paymentId'] = $paymentId;
+			}
+			if ($conversationId !== '') {
+				$detailPayload['conversationId'] = $conversationId;
+				$detailPayload['paymentConversationId'] = $conversationId;
+			}
+			try {
+				$resp = $client->request('POST', $baseUrl, '/payment/detail', $detailPayload, $apiKey, $secretKey);
+				if (strtolower(trim((string) ($resp['status'] ?? ''))) === 'success') {
+					$items = $this->extractRefundableItems($resp, $refundAmount->currency, $refundAmount->minorUnits);
+					$resolvedPaymentId = trim((string) ($resp['paymentId'] ?? $paymentId));
+					if ($items !== []) {
+						return [$items, $resolvedPaymentId];
+					}
+				}
+			} catch (\Throwable) {
+				// Fall through to Checkout Form detail lookup if available.
+			}
+		}
+
+		$mode = strtolower(trim((string) ($paidTx->responseData['mode'] ?? '')));
+		$cfToken = $checkoutToken !== '' ? $checkoutToken : ($mode === 'checkout_form' ? trim($paidTx->externalReference) : '');
+		if ($cfToken !== '') {
+			try {
+				$resp = $client->request('POST', $baseUrl, '/payment/iyzipos/checkoutform/auth/ecom/detail', [
+					'locale' => $locale,
+					'conversationId' => $conversationId !== '' ? $conversationId : $paidTx->id,
+					'token' => $cfToken,
+				], $apiKey, $secretKey);
+				if (strtolower(trim((string) ($resp['status'] ?? ''))) === 'success') {
+					$items = $this->extractRefundableItems($resp, $refundAmount->currency, $refundAmount->minorUnits);
+					$resolvedPaymentId = trim((string) ($resp['paymentId'] ?? $paymentId));
+					if ($items !== []) {
+						return [$items, $resolvedPaymentId];
+					}
+				}
+			} catch (\Throwable) {
+			}
+		}
+
+		return [[], $paymentId];
+	}
+
+	/**
+	 * Subtract amounts already refunded per `paymentTransactionId` from prior child Refund rows.
+	 *
+	 * @param list<array{paymentTransactionId: string, paid_minor: ?int}> $items
+	 * @return list<array{paymentTransactionId: string, paid_minor: ?int}>
+	 */
+	private function subtractPreviouslyRefundedItems(
+		TransactionRecord $paidTx,
+		array $items,
+		Money $refundAmount,
+	): array {
+		if ($paidTx->id === '' || !($this->wire() instanceof ProcessWire)) {
+			return $items;
+		}
+		$payments = Payments::instance($this);
+		if (!$payments instanceof Payments) {
+			return $items;
+		}
+
+		$children = $payments->tables()->findChildTransactions($paidTx->id);
+		if ($children === []) {
+			return $items;
+		}
+
+		$refundedByItem = [];
+		foreach ($children as $child) {
+			if ($child->type !== TransactionType::Refund || $child->status !== TransactionStatus::Success) {
+				continue;
+			}
+			$childRefunds = is_array($child->responseData['refunds'] ?? null) ? $child->responseData['refunds'] : [];
+			foreach ($childRefunds as $row) {
+				if (!is_array($row)) {
+					continue;
+				}
+				$ptxId = trim((string) ($row['paymentTransactionId'] ?? ''));
+				$rawPrice = $row['price'] ?? null;
+				if ($ptxId === '' || (!is_string($rawPrice) && !is_int($rawPrice) && !is_float($rawPrice))) {
+					continue;
+				}
+				try {
+					$minor = $this->moneyFromApiScalar($rawPrice, $refundAmount->currency, $refundAmount->minorUnits)->amountMinor;
+					$refundedByItem[$ptxId] = ($refundedByItem[$ptxId] ?? 0) + max(0, $minor);
+				} catch (\InvalidArgumentException|\OverflowException) {
+				}
+			}
+		}
+
+		if ($refundedByItem === []) {
+			return $items;
+		}
+
+		$adjusted = [];
+		foreach ($items as $item) {
+			$ptxId = $item['paymentTransactionId'];
+			$already = $refundedByItem[$ptxId] ?? 0;
+			if ($item['paid_minor'] === null) {
+				$adjusted[] = $item;
+				continue;
+			}
+			$remaining = max(0, $item['paid_minor'] - $already);
+			if ($remaining > 0) {
+				$adjusted[] = [
+					'paymentTransactionId' => $ptxId,
+					'paid_minor' => $remaining,
+				];
+			}
+		}
+
+		return $adjusted;
 	}
 
 	/**
@@ -2262,8 +2600,12 @@ final class IyzicoGateway extends Wire implements
 				}
 				$paidMinor = null;
 				$rawPaid = $row['paidPrice'] ?? $row['price'] ?? null;
-				if (is_string($rawPaid) || is_int($rawPaid) || is_float($rawPaid)) {
-					$paidMinor = $this->moneyFromApiScalar($rawPaid, $currency, $minorUnits)->amountMinor;
+				if ((is_string($rawPaid) && trim($rawPaid) !== '') || is_int($rawPaid) || is_float($rawPaid)) {
+					try {
+						$paidMinor = $this->moneyFromApiScalar($rawPaid, $currency, $minorUnits)->amountMinor;
+					} catch (\InvalidArgumentException|\OverflowException) {
+						$paidMinor = null;
+					}
 				}
 				$items[] = [
 					'paymentTransactionId' => $txId,
