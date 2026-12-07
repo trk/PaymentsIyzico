@@ -6,7 +6,7 @@ namespace ProcessWire;
 
 return [
 	'title' => 'Payments — iyzico Driver',
-	'version' => 10,
+	'version' => 11,
 	'summary' => 'iyzico REST v2 payment gateway driver for Payments supporting direct card, 3DS, hosted checkout form, installments, card storage, subscriptions, and X-IYZ-SIGNATURE-V3 webhooks.',
 	'href' => 'https://github.com/trk/PaymentsIyzico',
 	'author' => 'İskender Totoğlu',
