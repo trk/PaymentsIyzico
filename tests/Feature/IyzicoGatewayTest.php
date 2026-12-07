@@ -540,6 +540,7 @@ describe('PaymentsIyzico gateway driver', function (): void {
 			$canceled = $driver->cancelSubscription('sub_iyz_5001', true, $driverCfg);
 			expect($canceled['status'])->toBe('canceled');
 
+			$fake->queueJson(['status' => 'success', 'data' => ['referenceCode' => 'sub_iyz_5001', 'subscriptionStatus' => 'PENDING']]);
 			$fake->queueJson(['status' => 'success']);
 			expect($driver->reactivateSubscription('sub_iyz_5001', $driverCfg)['status'])->toBe('active');
 
@@ -1415,5 +1416,437 @@ describe('PaymentsIyzico gateway driver', function (): void {
 		$fake->queueJson(['status' => 'failure', 'errorCode' => '5099', 'errorMessage' => 'Second item declined']);
 		expect(static fn() => $gateway->refund($multiTx, Money::fromMinor(8000, 'TRY'), 'Partial', $config))
 			->toThrow(\ProcessWire\WireException::class, 'Already refunded items: ptx_item_1');
+	});
+
+	it('completes end-to-end Payments orchestrator contracts: return framing, webhook-to-refund hydration, sequential multi-item refunds, saved-source subscriptions, and reconciliation', function (): void {
+		$boot = \ProcessWire\bootPaymentsIyzicoForTesting();
+		$payments = $boot['payments'];
+		$pw = $payments->wire();
+
+		$fake = new FakeIyzicoTransport();
+		$payments->setHttpTransport($fake);
+
+		$secret = 'sandbox-secret-e2e-iyz';
+		$merchantId = '998877';
+		$handle = 'iyzico-e2e-' . bin2hex(random_bytes(3));
+		$gwEntry = $payments->gateways()->saveGateway([
+			'handle' => $handle,
+			'title' => 'iyzico E2E Gateway',
+			'driver_key' => 'iyzico',
+			'mode' => 'sandbox',
+			'is_active' => 1,
+			'credentials' => [
+				'api_key' => 'sandbox-api-e2e-iyz',
+				'secret_key' => $secret,
+				'merchant_id' => $merchantId,
+			],
+		]);
+
+		$planHandle = 'iyz-e2e-plan-' . bin2hex(random_bytes(3));
+		$planEntry = $payments->plans()->savePlan([
+			'handle' => $planHandle,
+			'title' => 'Pro Monthly TRY',
+			'gateway_handle' => $handle,
+			'external_plan_ref' => 'iyz_plan_ref_pro',
+			'amount_minor' => 29900,
+			'currency' => 'TRY',
+			'billing_interval' => 'month',
+			'interval_count' => 1,
+			'is_active' => 1,
+		]);
+
+		$invoicePaidFired = 0;
+		$hookId = $pw->addHookAfter('Payments::afterInvoicePaid', function () use (&$invoicePaidFired): void {
+			$invoicePaidFired++;
+		});
+
+		try {
+			// 1. Checkout Form webhook with non-hash conversationId settles via token -> upgrades externalReference -> refund hydrates itemTransactions via /payment/detail
+			$fake->queueJson([
+				'status' => 'success',
+				'token' => 'cf_e2e_tok_1',
+				'paymentPageUrl' => 'https://sandbox-api.iyzipay.com/checkoutform/v2/auth?token=cf_e2e_tok_1',
+			]);
+			$cfTx = $payments->purchase(new PaymentIntentRequest(
+				amount: Money::fromMinor(12000, 'TRY'),
+				gatewayHandle: $handle,
+				payableModule: 'PaymentsIyzicoTest',
+				payableType: 'order',
+				payableId: 'ord-cf-e2e-1',
+				metadata: ['conversation_id' => 'custom-non-hash-conv-1'],
+			));
+			expect($cfTx->status)->toBe(TransactionStatus::Redirect)
+				->and($cfTx->externalReference)->toBe('cf_e2e_tok_1');
+
+			$cfWhPayload = [
+				'iyziEventType' => 'CHECKOUT_FORM_AUTH',
+				'iyziPaymentId' => 'iyz_pay_cf_e2e_1',
+				'token' => 'cf_e2e_tok_1',
+				'paymentConversationId' => 'custom-non-hash-conv-1',
+				'status' => 'SUCCESS',
+			];
+			$cfWhBody = (string) json_encode($cfWhPayload, JSON_UNESCAPED_SLASHES);
+			$cfWhSig = IyzicoAuthSigner::computeWebhookSignature($secret, $cfWhPayload);
+			$cfWhRes = $payments->webhooks()->handleIncoming($handle, $cfWhBody, ['x-iyz-signature-v3' => $cfWhSig]);
+			expect($cfWhRes['status'])->toBe(200)
+				->and($cfWhRes['webhookStatus'])->toBe(WebhookStatus::Processed);
+
+			$settledCf = $payments->service()->getTransaction($cfTx->id);
+			expect($settledCf)->not->toBeNull()
+				->and($settledCf->status)->toBe(TransactionStatus::Success)
+				->and($settledCf->externalReference)->toBe('iyz_pay_cf_e2e_1')
+				->and($settledCf->responseData['previous_external_reference'] ?? '')->toBe('cf_e2e_tok_1');
+
+			// Refund after webhook settlement hydrates itemTransactions from /payment/detail
+			$fake->queueJson([
+				'status' => 'success',
+				'paymentStatus' => 'SUCCESS',
+				'paymentId' => 'iyz_pay_cf_e2e_1',
+				'itemTransactions' => [
+					['itemId' => 'ITEM-1', 'paymentTransactionId' => 'ptx_hyd_1', 'price' => '120.00', 'paidPrice' => '120.00'],
+				],
+			]);
+			$fake->queueJson([
+				'status' => 'success',
+				'paymentId' => 'iyz_pay_cf_e2e_1',
+				'paymentTransactionId' => 'ptx_hyd_1',
+				'hostReference' => 'hr_hyd_1',
+			]);
+			$hydRefund = $payments->refund($cfTx->id, Money::fromMinor(4000, 'TRY'), 'Post-webhook refund');
+			expect($hydRefund->status)->toBe(TransactionStatus::Success);
+			$detailCall = $fake->recorded[count($fake->recorded) - 2];
+			$refundCall = $fake->recorded[count($fake->recorded) - 1];
+			expect($detailCall['url'])->toContain('/payment/detail')
+				->and($refundCall['url'])->toContain('/payment/refund')
+				->and($refundCall['json']['paymentTransactionId'] ?? '')->toBe('ptx_hyd_1')
+				->and($refundCall['json']['price'] ?? '')->toBe('40.00');
+
+			// 2. Sequential partial refunds across 2 multi-item paymentTransactionIds
+			$fake->queueJson([
+				'status' => 'success',
+				'paymentId' => 'iyz_pay_seq_2',
+				'fraudStatus' => 1,
+				'itemTransactions' => [
+					['itemId' => 'A', 'paymentTransactionId' => 'ptx_seq_1', 'price' => '50.00', 'paidPrice' => '50.00'],
+					['itemId' => 'B', 'paymentTransactionId' => 'ptx_seq_2', 'price' => '50.00', 'paidPrice' => '50.00'],
+				],
+			]);
+			$multiPaidTx = $payments->purchase(new PaymentIntentRequest(
+				amount: Money::fromMinor(10000, 'TRY'),
+				gatewayHandle: $handle,
+				payableModule: 'PaymentsIyzicoTest',
+				payableType: 'order',
+				payableId: 'ord-seq-ref-1',
+				cardData: ['number' => '5528790000000008', 'exp_month' => '12', 'exp_year' => '2030', 'cvc' => '123'],
+			));
+			expect($multiPaidTx->status)->toBe(TransactionStatus::Success);
+
+			// First partial refund: 50.00 TRY -> exhausts ptx_seq_1
+			$fake->queueJson(['status' => 'success', 'paymentId' => 'iyz_pay_seq_2', 'paymentTransactionId' => 'ptx_seq_1', 'hostReference' => 'hr_seq_1']);
+			$ref1 = $payments->refund($multiPaidTx->id, Money::fromMinor(5000, 'TRY'), 'First item');
+			expect($ref1->status)->toBe(TransactionStatus::Success)
+				->and($fake->recorded[count($fake->recorded) - 1]['json']['paymentTransactionId'] ?? '')->toBe('ptx_seq_1');
+
+			// Second partial refund: 30.00 TRY -> must target ptx_seq_2, not already-exhausted ptx_seq_1
+			$fake->queueJson(['status' => 'success', 'paymentId' => 'iyz_pay_seq_2', 'paymentTransactionId' => 'ptx_seq_2', 'hostReference' => 'hr_seq_2']);
+			$ref2 = $payments->refund($multiPaidTx->id, Money::fromMinor(3000, 'TRY'), 'Second item');
+			expect($ref2->status)->toBe(TransactionStatus::Success)
+				->and($fake->recorded[count($fake->recorded) - 1]['json']['paymentTransactionId'] ?? '')->toBe('ptx_seq_2')
+				->and($fake->recorded[count($fake->recorded) - 1]['json']['price'] ?? '')->toBe('30.00');
+
+			// 3. Saved-source subscription -> SUBSCRIPTION_ORDER_SUCCESS (merchant_id fallback) -> deferred cancel (0 HTTP) -> immediate cancel -> switchPlan period dates
+			$fake->queueJson([
+				'status' => 'success',
+				'cardUserKey' => 'cuk_sub_e2e_1',
+				'cardToken' => 'ctok_sub_e2e_1',
+				'lastFourDigits' => '0008',
+				'cardAssociation' => 'MASTER_CARD',
+			]);
+			$savedSource = $payments->sources()->saveSource(
+				gatewayHandle: $handle,
+				sourcePayload: [
+					'card_number' => '5528790000000008',
+					'exp_month' => 12,
+					'exp_year' => 2030,
+					'card_holder_name' => 'Ada Lovelace',
+					'email' => 'ada@example.com',
+				],
+				contactId: null,
+				userId: 41,
+				setDefault: true,
+			);
+
+			$fake->queueJson([
+				'status' => 'success',
+				'data' => [
+					'referenceCode' => 'sub_iyz_e2e_1',
+					'customerReferenceCode' => 'cust_iyz_e2e_1',
+					'pricingPlanReferenceCode' => 'iyz_plan_ref_pro',
+					'subscriptionStatus' => 'ACTIVE',
+					'startDate' => 1767225600000,
+					'endDate' => 1769904000000,
+				],
+			]);
+			$subRecord = $payments->subscribe([
+				'plan_handle' => $planHandle,
+				'user_id' => 41,
+				'customer_email' => 'ada@example.com',
+				'customer_name' => 'Ada Lovelace',
+				'payment_source_id' => $savedSource->id,
+				'metadata' => [
+					'city' => 'Ankara',
+					'identity_number' => '22222222222',
+				],
+			]);
+			expect($subRecord->externalSubscriptionId)->toBe('sub_iyz_e2e_1')
+				->and($subRecord->status)->toBe(\Totoglu\Payments\Domain\SubscriptionStatus::Active);
+			$subInitReq = $fake->recorded[count($fake->recorded) - 1]['json'];
+			expect($subInitReq['paymentCard']['cardToken'] ?? '')->toBe('ctok_sub_e2e_1')
+				->and($subInitReq['paymentCard']['cardUserKey'] ?? '')->toBe('cuk_sub_e2e_1')
+				->and($subInitReq['customer']['identityNumber'] ?? '')->toBe('22222222222');
+
+			// Subscription webhook WITHOUT merchantId in JSON -> verified via gateway merchant_id fallback -> marks invoice paid & fires afterInvoicePaid
+			$subWh = [
+				'eventType' => 'SUBSCRIPTION_ORDER_SUCCESS',
+				'subscriptionReferenceCode' => 'sub_iyz_e2e_1',
+				'orderReferenceCode' => 'ord_iyz_e2e_inv_1',
+				'customerReferenceCode' => 'cust_iyz_e2e_1',
+				'pricingPlanReferenceCode' => 'iyz_plan_ref_pro',
+				'status' => 'SUCCESS',
+				'paidPrice' => '299.00',
+				'currency' => 'TRY',
+			];
+			$subWhSig = IyzicoAuthSigner::computeWebhookSignature($secret, $subWh, $merchantId);
+			$beforeWebhookInvoicePaid = $invoicePaidFired;
+			$subWhRes = $payments->webhooks()->handleIncoming($handle, (string) json_encode($subWh), ['x-iyz-signature-v3' => $subWhSig]);
+			expect($subWhRes['status'])->toBe(200)
+				->and($invoicePaidFired)->toBe($beforeWebhookInvoicePaid + 1);
+			$subInvoices = $payments->tables()->findInvoicesForSubscription($subRecord->id);
+			$matchedInv = null;
+			foreach ($subInvoices as $inv) {
+				if ($inv->externalInvoiceId === 'ord_iyz_e2e_inv_1') {
+					$matchedInv = $inv;
+				}
+			}
+			expect($matchedInv)->not->toBeNull()
+				->and($matchedInv->status)->toBe('paid');
+
+			// Deferred cancel (immediately: false) makes ZERO outbound HTTP calls and sets cancelAtPeriodEnd=true
+			$recordedBeforeDeferred = count($fake->recorded);
+			$deferredSub = $payments->subscriptions()->cancel($subRecord->id, false);
+			expect(count($fake->recorded))->toBe($recordedBeforeDeferred)
+				->and($deferredSub->status)->toBe(\Totoglu\Payments\Domain\SubscriptionStatus::Active)
+				->and($deferredSub->cancelAtPeriodEnd)->toBeTrue();
+
+			// Immediate cancel calls POST /v2/subscription/subscriptions/{ref}/cancel
+			$fake->queueJson(['status' => 'success']);
+			$canceledSub = $payments->subscriptions()->cancel($subRecord->id, true);
+			expect(count($fake->recorded))->toBe($recordedBeforeDeferred + 1)
+				->and($fake->recorded[count($fake->recorded) - 1]['url'])->toContain('/v2/subscription/subscriptions/sub_iyz_e2e_1/cancel')
+				->and($canceledSub->status)->toBe(\Totoglu\Payments\Domain\SubscriptionStatus::Canceled);
+
+			// switchPlan extracts updated startDate / endDate
+			$driver = $payments->drivers()->getDriver('iyzico');
+			expect($driver)->toBeInstanceOf(IyzicoGateway::class);
+			$gwCfg = $payments->gateways()->getGateway($handle, true)?->toDriverConfig() ?? [];
+			$fake->queueJson([
+				'status' => 'success',
+				'data' => [
+					'referenceCode' => 'sub_iyz_e2e_1',
+					'pricingPlanReferenceCode' => 'iyz_plan_ref_enterprise',
+					'subscriptionStatus' => 'ACTIVE',
+					'startDate' => 1769904000000,
+					'endDate' => 1772323200000,
+				],
+			]);
+			$switched = $driver->switchPlan('sub_iyz_e2e_1', 'iyz_plan_ref_enterprise', $gwCfg);
+			expect($switched['planRef'])->toBe('iyz_plan_ref_enterprise')
+				->and($switched['currentPeriodStart'])->toBe('2026-02-01 00:00:00')
+				->and($switched['currentPeriodEnd'])->toBe('2026-03-01 00:00:00');
+
+			// 4. Stale transaction reconciliation via PaymentService::reconcileStaleTransactions()
+			$staleTx = $payments->tables()->insertTransaction([
+				'id' => sprintf('%08x-%04x-4%03x-8%03x-%012x', random_int(0, 0xffffffff), random_int(0, 0xffff), random_int(0, 0x0fff), random_int(0, 0x0fff), random_int(0, 0xffffffffffff)),
+				'hash' => bin2hex(random_bytes(32)),
+				'gateway_handle' => $handle,
+				'driver_key' => 'iyzico',
+				'type' => 'purchase',
+				'status' => 'pending',
+				'amount_minor' => 8500,
+				'currency' => 'TRY',
+				'payment_amount_minor' => 8500,
+				'payment_currency' => 'TRY',
+				'external_reference' => 'iyz_stale_pay_1',
+				'payable_module' => 'PaymentsIyzicoTest',
+				'payable_type' => 'order',
+				'payable_id' => 'ord-stale-1',
+				'response_json' => (string) json_encode(['conversationId' => 'conv_stale_1']),
+				'created_at' => gmdate('Y-m-d H:i:s', time() - 7200),
+				'updated_at' => gmdate('Y-m-d H:i:s', time() - 7200),
+			]);
+			$fake->queueJson([
+				'status' => 'success',
+				'paymentStatus' => 'SUCCESS',
+				'paymentId' => 'iyz_stale_pay_1',
+				'conversationId' => 'conv_stale_1',
+				'currency' => 'TRY',
+				'paidPrice' => '85.00',
+				'itemTransactions' => [
+					['itemId' => 'S1', 'paymentTransactionId' => 'ptx_stale_1', 'price' => '85.00', 'paidPrice' => '85.00'],
+				],
+			]);
+			$recSummary = $payments->service()->reconcileStaleTransactions(30, 50);
+			expect($recSummary['checked'])->toBeGreaterThanOrEqual(1)
+				->and($payments->service()->getTransaction($staleTx->id)?->status)->toBe(TransactionStatus::Success);
+		} finally {
+			$pw->removeHook($hookId);
+			$payments->plans()->deletePlan($planEntry->id);
+			$payments->gateways()->deleteGateway($gwEntry->id);
+		}
+	});
+
+	it('hardens IDOR metadata.payment_source_id, settles 3DS without paymentStatus, sends paymentConversationId, normalizes relative callbackUrl, preserves non-TRY sub currency, and reactivates ACTIVE subscriptions cleanly', function (): void {
+		$fake = new FakeIyzicoTransport();
+		$gateway = new IyzicoGateway($fake);
+		$secret = 'sandbox-secret-hardening';
+		$cfg = [
+			'api_key' => 'sandbox-api-hardening',
+			'secret_key' => $secret,
+			'mode' => 'sandbox',
+		];
+
+		// 1. 3DS /payment/3dsecure/auth omitting paymentStatus settles to Success
+		$tx3ds = TransactionRecord::fromRow([
+			'id' => 'tx-iyz-3ds-nostatus',
+			'hash' => str_repeat('a', 64),
+			'type' => TransactionType::Purchase->value,
+			'status' => TransactionStatus::Redirect->value,
+			'amount_minor' => 15000,
+			'currency' => 'TRY',
+			'payment_amount_minor' => 15000,
+			'payment_currency' => 'TRY',
+			'external_reference' => 'iyz_3ds_real_1',
+			'response_json' => (string) json_encode(['mode' => '3ds', 'paymentId' => 'iyz_3ds_real_1', 'conversationId' => 'conv_3ds_1']),
+		]);
+		$fake->queueJson([
+			'status' => 'success',
+			'phase' => 'AUTH',
+			'paymentId' => 'iyz_3ds_real_1',
+			'conversationId' => 'conv_3ds_1',
+			'currency' => 'TRY',
+			'paidPrice' => '150.00',
+			'fraudStatus' => 1,
+			'itemTransactions' => [['paymentTransactionId' => 'ptx_3ds_1', 'price' => '150.00', 'paidPrice' => '150.00']],
+		]);
+		$out3ds = $gateway->completeReturn($tx3ds, ['status' => 'success', 'mdStatus' => '1', 'paymentId' => 'iyz_3ds_real_1'], $cfg);
+		expect($out3ds->status)->toBe(TransactionStatus::Success);
+
+		// 2. initiatePayment & customerPortalUrl normalize relative callbackUrl to https://
+		$fake->queueJson(['status' => 'success', 'token' => 'cf_rel_1', 'paymentPageUrl' => 'https://sandbox-api.iyzipay.com/cf?token=cf_rel_1']);
+		$gateway->purchase(new PaymentIntentRequest(
+			amount: Money::fromMinor(5000, 'TRY'),
+			payableReference: 'REL-1',
+			returnUrl: '/_payments/return/' . str_repeat('b', 64),
+		), $cfg);
+		expect($fake->recorded[count($fake->recorded) - 1]['json']['callbackUrl'] ?? '')->toMatch('#^https?://.+/_payments/return/#');
+
+		$fake->queueJson(['status' => 'success', 'paymentPageUrl' => 'https://sandbox-api.iyzipay.com/cu']);
+		$gateway->customerPortalUrl('cust_rel_1', '/account/billing', $cfg);
+		expect($fake->recorded[count($fake->recorded) - 1]['json']['callbackUrl'] ?? '')->toMatch('#^https?://.+/account/billing$#');
+
+		// 3. fetchTransactionStatus includes paymentConversationId on POST /payment/detail
+		$detailTx = TransactionRecord::fromRow([
+			'id' => 'tx-iyz-det-conv',
+			'hash' => str_repeat('c', 64),
+			'type' => TransactionType::Purchase->value,
+			'status' => TransactionStatus::Pending->value,
+			'amount_minor' => 5000,
+			'currency' => 'TRY',
+			'payment_amount_minor' => 5000,
+			'payment_currency' => 'TRY',
+			'external_reference' => '',
+			'response_json' => (string) json_encode(['conversationId' => 'conv_lookup_1']),
+		]);
+		$fake->queueJson([
+			'status' => 'success',
+			'paymentStatus' => 'SUCCESS',
+			'paymentId' => 'iyz_det_1',
+			'conversationId' => 'conv_lookup_1',
+			'currency' => 'TRY',
+			'paidPrice' => '50.00',
+		]);
+		$gateway->fetchTransactionStatus($detailTx, $cfg);
+		expect($fake->recorded[count($fake->recorded) - 1]['json']['paymentConversationId'] ?? '')->toBe('conv_lookup_1');
+
+		// 4. Subscription webhook omitting currency emits '' (not hardcoded TRY)
+		$subWh = [
+			'merchantId' => 111222,
+			'eventType' => 'subscription.order.success',
+			'subscriptionReferenceCode' => 'sub_eur_1',
+			'orderReferenceCode' => 'ord_eur_1',
+			'customerReferenceCode' => 'cust_eur_1',
+			'status' => 'SUCCESS',
+			'paidPrice' => '25.00',
+		];
+		$subSig = IyzicoAuthSigner::computeWebhookSignature($secret, $subWh);
+		$parsedSub = $gateway->verifyAndParseWebhook((string) json_encode($subWh), ['x-iyz-signature-v3' => $subSig], $cfg);
+		expect($parsedSub->payload['_subscription']['currency'] ?? null)->toBe('');
+
+		// 5. CHECKOUT_FORM_AUTH _settlement_meta omits checkout_token (avoids SecretBox '[REDACTED]' shadowing)
+		$cfWh = [
+			'iyziEventType' => 'CHECKOUT_FORM_AUTH',
+			'iyziPaymentId' => 'iyz_cf_noredact_1',
+			'token' => 'cf_tok_noredact_1',
+			'paymentConversationId' => 'conv_cf_1',
+			'status' => 'SUCCESS',
+		];
+		$cfSig = IyzicoAuthSigner::computeWebhookSignature($secret, $cfWh);
+		$parsedCf = $gateway->verifyAndParseWebhook((string) json_encode($cfWh), ['x-iyz-signature-v3' => $cfSig], $cfg);
+		expect($parsedCf->payload['_settlement_meta']['checkout_reference'] ?? '')->toBe('cf_tok_noredact_1')
+			->and(array_key_exists('checkout_token', $parsedCf->payload['_settlement_meta'] ?? []))->toBeFalse();
+
+		// 6. reactivateSubscription on ACTIVE subscription skips /activate, while CANCELED / UPGRADED / empty throws
+		$reqBeforeReact = count($fake->recorded);
+		$fake->queueJson(['status' => 'success', 'data' => ['referenceCode' => 'sub_act_1', 'subscriptionStatus' => 'ACTIVE']]);
+		$react = $gateway->reactivateSubscription('sub_act_1', $cfg);
+		expect($react['status'])->toBe('active')
+			->and($react['cancelAtPeriodEnd'])->toBeFalse()
+			->and(count($fake->recorded))->toBe($reqBeforeReact + 1)
+			->and($fake->recorded[$reqBeforeReact]['method'])->toBe('GET');
+
+		$fake->queueJson(['status' => 'success', 'data' => ['referenceCode' => 'sub_can_1', 'subscriptionStatus' => 'CANCELED']]);
+		expect(static fn() => $gateway->reactivateSubscription('sub_can_1', $cfg))->toThrow(\ProcessWire\WireException::class);
+
+		// 6b. THREEDS_AUTH webhook (no token) emits _settlement_meta with paymentId + external_reference
+		$tdsWh = [
+			'iyziEventType' => 'THREEDS_AUTH',
+			'paymentId' => '24567890',
+			'paymentConversationId' => str_repeat('a', 64),
+			'status' => 'SUCCESS',
+		];
+		$tdsSig = IyzicoAuthSigner::computeWebhookSignature($secret, $tdsWh);
+		$parsedTds = $gateway->verifyAndParseWebhook((string) json_encode($tdsWh), ['x-iyz-signature-v3' => $tdsSig], $cfg);
+		expect($parsedTds->payload['_settlement_meta']['paymentId'] ?? '')->toBe('24567890')
+			->and($parsedTds->payload['_settlement_meta']['external_reference'] ?? '')->toBe('24567890');
+
+		// 6c. normalizeAbsoluteUrl rejects javascript: and protocol-relative //evil.com callback URLs
+		expect(static fn() => $gateway->customerPortalUrl('cust_bad_1', 'javascript:alert(1)', $cfg))
+			->toThrow(\ProcessWire\WireException::class);
+		expect(static fn() => $gateway->customerPortalUrl('cust_bad_1', '//evil.com/cb', $cfg))
+			->toThrow(\ProcessWire\WireException::class);
+
+		// 7. createSubscription ignores metadata.payment_source_id (blocks IDOR), falls back to metadata.callback_url when top-level return_url is ''
+		$fake->queueJson(['status' => 'success', 'token' => 'sub_cf_no_idor', 'paymentPageUrl' => 'https://sandbox-api.iyzipay.com/sub?t=1']);
+		$subNoIdor = $gateway->createSubscription([
+			'plan_ref' => 'plan_1',
+			'return_url' => '',
+			'metadata' => [
+				'payment_source_id' => '00000000-0000-7000-8000-000000000099',
+				'callback_url' => 'https://shop.example.com/sub-cb',
+			],
+		], $cfg);
+		expect($subNoIdor['checkoutToken'] ?? '')->toBe('sub_cf_no_idor')
+			->and($fake->recorded[count($fake->recorded) - 1]['url'])->toContain('/v2/subscription/checkoutform/initialize')
+			->and($fake->recorded[count($fake->recorded) - 1]['json']['callbackUrl'] ?? '')->toBe('https://shop.example.com/sub-cb');
 	});
 });
