@@ -125,4 +125,16 @@ describe('IyzicoAuthSigner and IyzicoBasketBuilder', function (): void {
 		expect(fn () => IyzicoHttpClient::validateBaseUrl('https://user:pass@sandbox-api.iyzipay.com'))->toThrow(WireException::class);
 		expect(fn () => IyzicoHttpClient::validateBaseUrl(''))->toThrow(WireException::class);
 	});
+
+	it('handles non-scalar error fields in extractErrorMessage without PHP warnings', function (): void {
+		expect(IyzicoHttpClient::extractErrorMessage([
+			'errorCode' => ['bad'],
+			'errorMessage' => ['nested'],
+		], 'Fallback error'))->toBe('Fallback error');
+
+		expect(IyzicoHttpClient::extractErrorMessage([
+			'errorCode' => '5001',
+			'errorMessage' => 'Declined',
+		], 'Fallback error'))->toBe('[5001] Declined');
+	});
 });

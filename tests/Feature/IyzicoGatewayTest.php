@@ -1848,5 +1848,70 @@ describe('PaymentsIyzico gateway driver', function (): void {
 		expect($subNoIdor['checkoutToken'] ?? '')->toBe('sub_cf_no_idor')
 			->and($fake->recorded[count($fake->recorded) - 1]['url'])->toContain('/v2/subscription/checkoutform/initialize')
 			->and($fake->recorded[count($fake->recorded) - 1]['json']['callbackUrl'] ?? '')->toBe('https://shop.example.com/sub-cb');
+
+		// 8. Off-domain HTTPS paymentPageUrl is rejected while iyzico.com / iyzipay.com hosts are accepted
+		$fake->queueJson(['status' => 'success', 'token' => 'sub_tok_evil', 'paymentPageUrl' => 'https://evil.example.com/phish']);
+		$subEvilUrl = $gateway->createSubscription([
+			'plan_ref' => 'plan_1',
+			'checkout_mode' => 'checkout_form',
+			'return_url' => 'https://shop.example.com/sub-cb',
+		], $cfg);
+		expect($subEvilUrl['paymentPageUrl'] ?? null)->toBe('');
+
+		$fake->queueJson(['status' => 'success', 'token' => 'sub_tok_good', 'paymentPageUrl' => 'https://checkout.iyzico.com/sub?t=1']);
+		$subGoodUrl = $gateway->createSubscription([
+			'plan_ref' => 'plan_1',
+			'checkout_mode' => 'checkout_form',
+			'return_url' => 'https://shop.example.com/sub-cb',
+		], $cfg);
+		expect($subGoodUrl['paymentPageUrl'] ?? null)->toBe('https://checkout.iyzico.com/sub?t=1');
+
+		// 9. Oversized webhook payload is rejected before JSON decoding
+		$oversizedBody = str_repeat('a', 1_048_577);
+		expect(static fn() => $gateway->verifyAndParseWebhook(
+			$oversizedBody,
+			['x-iyz-signature-v3' => 'deadbeef'],
+			$cfg
+		))->toThrow(WireException::class, 'exceeds maximum allowed size');
+
+		// 10. Unsigned non-scalar webhook fields & array-typed return params do not trigger PHP warnings
+		$nonScalarSubWh = [
+			'merchantId' => 111222,
+			'eventType' => 'subscription.order.success',
+			'subscriptionReferenceCode' => 'sub_ns_1',
+			'orderReferenceCode' => 'ord_ns_1',
+			'customerReferenceCode' => 'cust_ns_1',
+			'status' => 'SUCCESS',
+			'pricingPlanReferenceCode' => ['bad'],
+			'amount_minor' => ['bad'],
+			'message' => ['bad'],
+		];
+		$nonScalarSig = IyzicoAuthSigner::computeWebhookSignature($secret, $nonScalarSubWh);
+		$parsedNonScalar = $gateway->verifyAndParseWebhook(
+			(string) json_encode($nonScalarSubWh),
+			['x-iyz-signature-v3' => $nonScalarSig],
+			$cfg
+		);
+		expect($parsedNonScalar->message)->toBe('')
+			->and($parsedNonScalar->payload['_subscription']['plan_ref'] ?? null)->toBe('')
+			->and($parsedNonScalar->payload['_subscription']['amount_minor'] ?? null)->toBe(0);
+
+		$fake->queueJson([
+			'status' => 'success',
+			'paymentStatus' => 'SUCCESS',
+			'paymentId' => 'iyz_3ds_real_1',
+			'conversationId' => 'conv_3ds_1',
+			'currency' => 'TRY',
+			'paidPrice' => '150.00',
+			'fraudStatus' => 1,
+		]);
+		$arrayReturnOutcome = $gateway->completeReturn($tx3ds, [
+			'token' => ['ignored'],
+			'paymentId' => ['ignored'],
+			'conversationId' => ['ignored'],
+			'status' => ['ignored'],
+			'mdStatus' => ['ignored'],
+		], $cfg);
+		expect($arrayReturnOutcome->status)->toBe(TransactionStatus::Success);
 	});
 });
