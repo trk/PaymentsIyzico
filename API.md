@@ -6,13 +6,13 @@ Public PHP API for `ProcessWire\PaymentsIyzico`, `Totoglu\PaymentsIyzico\IyzicoG
 
 ## Module Facade: `ProcessWire\PaymentsIyzico`
 
-Implements `Module`. Module descriptor: `autoload => false`, `singular => true`, `permanent => false`, `paymentsDriver => true`, `requires => ['PHP>=8.4', 'ProcessWire>=3.0.271', 'Payments']`.
+Implements `Module`. Static module descriptor in `PaymentsIyzico.info.php`: `autoload => false`, `singular => true`, `permanent => false`, `paymentsDriver => true`, `requires => ['PHP>=8.4', 'ProcessWire>=3.0.271', 'Payments']`.
 
 | Method | Signature | Description |
 |---|---|---|
-| `getModuleInfo` | `public static function getModuleInfo(): array` | Pure static module descriptor. |
+| `wired` | `public function wired(): void` | Registers `Totoglu\PaymentsIyzico` namespace once wired to ProcessWire. |
 | `init` | `public function init(): void` | Hooks `Payments::registerDrivers` lazily. |
-| `gateway` | `public function gateway(): IyzicoGateway` | Returns `IyzicoGateway` configured with `Payments::http()`. |
+| `gateway` | `public function gateway(): IyzicoGateway` | Returns wired `IyzicoGateway` instance. |
 
 ---
 
@@ -32,7 +32,7 @@ public function __construct(?HttpTransportInterface $httpTransport = null)
 | `driverLabel()` | `string` | `'iyzico'` |
 | `http()` | `HttpTransportInterface` | Returns injected transport or `WireHttpTransport`. |
 | `capabilities()` | `GatewayCapabilities` | `supportsOnsite`, `supportsOffsite`, `supportsSavedSources`, `supportsPartialRefund`, `supportsVoid`, `supportsSubscriptions`, `supportsInstallments` = `true`; `isMerchantOfRecord`, `handlesTaxCalculation`, `handlesInvoicing`, `handlesCurrencyConversion`, `supportsOverlayCheckout`, `supportsPartialCapture`, `supportsCustomerPortal`, `supportsZeroAmount` = `false`. |
-| `configSchema()` | `array` | Defines `api_key`, `secret_key`, `sandbox_base_url`, `live_base_url`, `default_locale`. |
+| `configSchema()` | `array` | Defines `api_key`, `secret_key`, `sandbox_base_url`, `live_base_url`, `default_locale`, `webhook_tolerance_seconds`, `merchant_id`. |
 
 ### Payment & Return Operations (`PaymentGatewayInterface`)
 
@@ -109,10 +109,10 @@ Validates `X-IYZ-SIGNATURE-V3` via `IyzicoAuthSigner::verifyWebhookSignature()`,
 | `buildSignaturePayload()` | `public static function buildSignaturePayload(string $randomKey, string $uriPath, string $jsonBody = ''): string` (`$randomKey . $uriPath . $jsonBody`) |
 | `signRequest()` | `public static function signRequest(string $apiKey, string $secretKey, string $uriPath, string $jsonBody = '', ?string $randomKey = null): array` (`array{authorization: string, randomKey: string, signature: string}`) |
 | `buildAuthorizationHeader()` | `public static function buildAuthorizationHeader(string $apiKey, string $secretKey, string $uriPath, string $jsonBody = '', ?string $randomKey = null): string` |
-| `computeWebhookSignature()` | `public static function computeWebhookSignature(string $secretKey, array $payload): string` |
-| `verifyWebhookSignature()` | `public static function verifyWebhookSignature(string $secretKey, string $signatureHeader, array $payload): bool` |
+| `computeWebhookSignature()` | `public static function computeWebhookSignature(string $secretKey, array $payload, string $fallbackMerchantId = ''): string` |
+| `verifyWebhookSignature()` | `public static function verifyWebhookSignature(string $secretKey, string $signatureHeader, array $payload, string $fallbackMerchantId = ''): bool` |
 | `isSubscriptionWebhookPayload()` | `public static function isSubscriptionWebhookPayload(array $payload): bool` |
-| `buildWebhookSignatureInput()` | `public static function buildWebhookSignatureInput(string $secretKey, array $payload): string` |
+| `buildWebhookSignatureInput()` | `public static function buildWebhookSignatureInput(string $secretKey, array $payload, string $fallbackMerchantId = ''): string` |
 
 ---
 

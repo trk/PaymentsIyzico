@@ -84,6 +84,7 @@ Configure credentials in `Setup > Payments > Gateways` (supporting `SecretBox` `
 | `live_base_url` | `url` | `'https://api.iyzipay.com'` | HTTPS `*.iyzipay.com` production API endpoint (`mode === 'live'`). |
 | `default_locale` | `select` | `'tr'` | API and Checkout Form locale (`'tr'` or `'en'`). |
 | `webhook_tolerance_seconds` | `integer` | `300` | Maximum allowed `iyziEventTime` replay tolerance in seconds (`30`–`86400`). |
+| `merchant_id` | `text` | `''` | Optional iyzico merchant ID used as fallback when subscription webhooks omit `merchantId`. |
 
 ---
 

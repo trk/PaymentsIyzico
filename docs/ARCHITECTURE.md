@@ -24,7 +24,7 @@ flowchart LR
 
 ## Boot & Lazy Registration Lifecycle
 
-1. **Autoloading & Metadata (`getModuleInfo()` / `__construct()`):** Declares `'autoload' => false, 'singular' => true, 'paymentsDriver' => true` so `Payments` loads it on demand when drivers boot. Registers PSR-4 namespace `Totoglu\PaymentsIyzico` -> `src/` via `WireClassLoader`. Keeps `static getModuleInfo()` strictly static without eager class compilation.
+1. **Autoloading & Metadata (`PaymentsIyzico.info.php` / `__construct()`):** Declares `'autoload' => false, 'singular' => true, 'paymentsDriver' => true` so `Payments` loads it on demand when drivers boot. Registers PSR-4 namespace `Totoglu\PaymentsIyzico` -> `src/` via `WireClassLoader`. Keeps `PaymentsIyzico.info.php` strictly static without eager class compilation.
 2. **Driver Hook (`init()`):** Hooks `Payments::registerDrivers` so `IyzicoGateway` is instantiated only when `DriverRegistry` boots on demand.
 3. **Transport Injection:** Binds `Payments::http()` to `IyzicoGateway`, allowing tests to swap deterministic HTTP stubs via `Payments::setHttpTransport()`.
 

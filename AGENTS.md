@@ -19,7 +19,7 @@ Authoritative development rules for `site/modules/PaymentsIyzico` (`ProcessWire\
 
 ## 2. Driver, Signing & Parity Invariants
 
-- **Pure Static Metadata & Pull-Discovery Boot:** Keep `getModuleInfo()` purely static (`'autoload' => false, 'singular' => true, 'paymentsDriver' => true`), register `Totoglu\PaymentsIyzico` -> `src/` in `__construct()`/`wired()`/`init()`/`gateway()`, and attach `Payments::registerDrivers` lazily in `init()`.
+- **Pure Static Metadata & Pull-Discovery Boot:** Keep `PaymentsIyzico.info.php` purely static (`'autoload' => false, 'singular' => true, 'paymentsDriver' => true`), register `Totoglu\PaymentsIyzico` -> `src/` in `__construct()`/`wired()`/`init()`/`gateway()`, and attach `Payments::registerDrivers` lazily in `init()`.
 - **Injected SSRF Transport:** Perform all outbound API requests through `IyzicoHttpClient` backed by `HttpTransportInterface` (`Payments::http()`), validating base URLs with `IyzicoHttpClient::validateBaseUrl()`.
 - **Mandatory Basket Parity:** Always route item/order totals through `IyzicoBasketBuilder` (`Money::allocate()` + `assertParity()`) so `sum(basketItems[].price_minor) === paidPrice_minor`.
 - **Strict Capability Honesty:** Reject unsupported operations cleanly with `WireException` (such as partial `capture()` and `pauseSubscription()`) matching `GatewayCapabilities`.
