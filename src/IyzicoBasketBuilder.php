@@ -609,18 +609,19 @@ final class IyzicoBasketBuilder
 	 */
 	private static function resolveLineMinor(array $raw, Money $paidTotal): int
 	{
-		$qty = max(1, (int) ($raw['quantity'] ?? $raw['qty'] ?? 1));
+		$rawQty = $raw['quantity'] ?? $raw['qty'] ?? 1;
+		$qty = is_numeric($rawQty) ? max(1, (int) $rawQty) : 1;
 
-		if (array_key_exists('price_minor', $raw)) {
+		if (array_key_exists('price_minor', $raw) && is_numeric($raw['price_minor'])) {
 			return (int) $raw['price_minor'];
 		}
-		if (array_key_exists('total_minor', $raw)) {
+		if (array_key_exists('total_minor', $raw) && is_numeric($raw['total_minor'])) {
 			return (int) $raw['total_minor'];
 		}
-		if (array_key_exists('amount_minor', $raw)) {
+		if (array_key_exists('amount_minor', $raw) && is_numeric($raw['amount_minor'])) {
 			return (int) $raw['amount_minor'];
 		}
-		if (array_key_exists('unit_price_minor', $raw)) {
+		if (array_key_exists('unit_price_minor', $raw) && is_numeric($raw['unit_price_minor'])) {
 			return (int) $raw['unit_price_minor'] * $qty;
 		}
 

@@ -91,8 +91,10 @@ final class IyzicoHttpClient
 	 */
 	public static function extractErrorMessage(array $decoded, string $fallback): string
 	{
-		$code = trim((string) ($decoded['errorCode'] ?? ''));
-		$msg = trim((string) ($decoded['errorMessage'] ?? $decoded['message'] ?? ''));
+		$rawCode = $decoded['errorCode'] ?? null;
+		$code = is_scalar($rawCode) ? trim((string) $rawCode) : '';
+		$rawMsg = $decoded['errorMessage'] ?? $decoded['message'] ?? null;
+		$msg = is_scalar($rawMsg) ? trim((string) $rawMsg) : '';
 		if ($msg === '') {
 			return $fallback;
 		}
@@ -136,11 +138,14 @@ final class IyzicoHttpClient
 	private static function scrubSecrets(string $message, string $apiKey, string $secretKey): string
 	{
 		$scrubbed = $message;
-		if ($apiKey !== '') {
-			$scrubbed = str_replace($apiKey, '[REDACTED]', $scrubbed);
+		$needles = [];
+		foreach ([$apiKey, trim($apiKey), $secretKey, trim($secretKey)] as $candidate) {
+			if ($candidate !== '' && !in_array($candidate, $needles, true)) {
+				$needles[] = $candidate;
+			}
 		}
-		if ($secretKey !== '') {
-			$scrubbed = str_replace($secretKey, '[REDACTED]', $scrubbed);
+		foreach ($needles as $needle) {
+			$scrubbed = str_replace($needle, '[REDACTED]', $scrubbed);
 		}
 		$replaced = preg_replace('/\bIYZWSv2\s+\S+/i', '[REDACTED]', $scrubbed);
 

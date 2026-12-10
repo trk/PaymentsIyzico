@@ -45,6 +45,7 @@ final class IyzicoGateway extends Wire implements
 {
 	private const string DEFAULT_SANDBOX_BASE_URL = 'https://sandbox-api.iyzipay.com';
 	private const string DEFAULT_LIVE_BASE_URL = 'https://api.iyzipay.com';
+	private const int MAX_WEBHOOK_BYTES = 1_048_576;
 
 	public function __construct(
 		private readonly ?HttpTransportInterface $httpTransport = null,
@@ -108,7 +109,7 @@ final class IyzicoGateway extends Wire implements
 		return [
 			[
 				'name' => 'api_key',
-				'type' => 'password',
+				'type' => 'secret',
 				'isSecret' => true,
 				'secretMasked' => true,
 				'secret' => true,
@@ -118,7 +119,7 @@ final class IyzicoGateway extends Wire implements
 			],
 			[
 				'name' => 'secret_key',
-				'type' => 'password',
+				'type' => 'secret',
 				'isSecret' => true,
 				'secretMasked' => true,
 				'secret' => true,
@@ -142,7 +143,7 @@ final class IyzicoGateway extends Wire implements
 			],
 			[
 				'name' => 'default_locale',
-				'type' => 'select',
+				'type' => 'segmented',
 				'label' => 'Default Locale',
 				'default' => 'tr',
 				'options' => [
@@ -311,7 +312,7 @@ final class IyzicoGateway extends Wire implements
 					$summary = implode(', ', $summaryParts);
 					$detail = $e->getMessage() . " [Already refunded items: {$summary}]";
 					$pw = $this->wire();
-					if ($pw instanceof \ProcessWire\ProcessWire) {
+					if ($pw instanceof ProcessWire) {
 						$pw->log->error('iyzico partial multi-item refund error: ' . $detail);
 					}
 					throw new WireException($detail, 0, $e);
@@ -400,7 +401,7 @@ final class IyzicoGateway extends Wire implements
 		$storedPaymentId = trim((string) ($tx->responseData['paymentId'] ?? ''));
 		$extRef = trim($tx->externalReference);
 		$redirectToken = $this->extractTokenFromRedirectUrl($tx->redirectUrl());
-		$reqToken = trim((string) ($requestData['token'] ?? ''));
+		$reqToken = trim(self::scalarFromArray($requestData, 'token'));
 
 		$isCheckoutForm = false;
 		if ($mode === 'checkout_form') {
@@ -1192,6 +1193,10 @@ final class IyzicoGateway extends Wire implements
 			throw new WireException('Missing X-IYZ-SIGNATURE-V3 webhook signature header.');
 		}
 
+		if (strlen($rawBody) > self::MAX_WEBHOOK_BYTES) {
+			throw new WireException('iyzico webhook payload exceeds maximum allowed size.');
+		}
+
 		try {
 			$decoded = json_decode($rawBody, true, 64, JSON_THROW_ON_ERROR);
 		} catch (\JsonException $e) {
@@ -1212,7 +1217,7 @@ final class IyzicoGateway extends Wire implements
 			$rawEventTime = (int) $decoded['iyziEventTime'];
 			$eventTs = $rawEventTime > 9_999_999_999 ? intdiv($rawEventTime, 1000) : $rawEventTime;
 			$rawTol = $gatewayConfig['webhook_tolerance_seconds'] ?? null;
-			$tolerance = ($rawTol === null || $rawTol === '' || (int) $rawTol <= 0) ? 300 : (int) $rawTol;
+			$tolerance = (is_numeric($rawTol) && (int) $rawTol > 0) ? min(86400, (int) $rawTol) : 300;
 			if ($eventTs > 0 && abs(time() - $eventTs) > $tolerance) {
 				throw new WireException('iyzico webhook iyziEventTime exceeds allowed replay tolerance.');
 			}
@@ -1259,7 +1264,7 @@ final class IyzicoGateway extends Wire implements
 			taxMinor: 0,
 			invoiceNumber: '',
 			invoicePdfUrl: '',
-			message: trim((string) ($decoded['errorMessage'] ?? $decoded['message'] ?? '')),
+			message: trim(self::scalarFromArray($decoded, 'errorMessage', 'message')),
 			payload: $decoded,
 		);
 	}
@@ -1553,10 +1558,10 @@ final class IyzicoGateway extends Wire implements
 		$storedExtRef = trim($tx->externalReference);
 		$storedPaymentId = trim((string) ($tx->responseData['paymentId'] ?? ''));
 		$authoritativePaymentId = $storedExtRef !== '' ? $storedExtRef : $storedPaymentId;
-		$reqPaymentId = trim((string) ($requestData['paymentId'] ?? ''));
+		$reqPaymentId = trim(self::scalarFromArray($requestData, 'paymentId'));
 
 		if ($authoritativePaymentId !== '') {
-			if ($reqPaymentId !== '' && $reqPaymentId !== $authoritativePaymentId) {
+			if ($reqPaymentId !== '' && !hash_equals($authoritativePaymentId, $reqPaymentId)) {
 				throw new WireException('Return paymentId does not match transaction reference.');
 			}
 			$paymentId = $authoritativePaymentId;
@@ -1565,13 +1570,13 @@ final class IyzicoGateway extends Wire implements
 		}
 
 		$expectedConversationId = trim((string) ($tx->responseData['conversationId'] ?? ''));
-		$reqConversationId = trim((string) ($requestData['conversationId'] ?? ''));
-		if ($expectedConversationId !== '' && $reqConversationId !== '' && $reqConversationId !== $expectedConversationId) {
+		$reqConversationId = trim(self::scalarFromArray($requestData, 'conversationId'));
+		if ($expectedConversationId !== '' && $reqConversationId !== '' && !hash_equals($expectedConversationId, $reqConversationId)) {
 			throw new WireException('Return conversationId does not match transaction reference.');
 		}
 
-		$cbStatus = strtolower(trim((string) ($requestData['status'] ?? '')));
-		$mdStatus = trim((string) ($requestData['mdStatus'] ?? ''));
+		$cbStatus = strtolower(trim(self::scalarFromArray($requestData, 'status')));
+		$mdStatus = trim(self::scalarFromArray($requestData, 'mdStatus'));
 
 		if ($cbStatus === 'failure' || ($mdStatus !== '' && $mdStatus !== '1')) {
 			return new TransactionOutcome(
@@ -1603,7 +1608,7 @@ final class IyzicoGateway extends Wire implements
 			'conversationId' => $conversationId,
 			'paymentId' => $paymentId,
 		];
-		$conversationData = trim((string) ($requestData['conversationData'] ?? ''));
+		$conversationData = trim(self::scalarFromArray($requestData, 'conversationData'));
 		if ($conversationData !== '') {
 			$payload['conversationData'] = $conversationData;
 		}
@@ -1627,9 +1632,9 @@ final class IyzicoGateway extends Wire implements
 			? $storedCheckoutRef
 			: ($storedExtRef !== '' ? $storedExtRef : $storedRedirectToken);
 
-		$reqToken = trim((string) ($requestData['token'] ?? ''));
+		$reqToken = trim(self::scalarFromArray($requestData, 'token'));
 		if ($authoritativeToken !== '') {
-			if ($reqToken !== '' && $reqToken !== $authoritativeToken) {
+			if ($reqToken !== '' && !hash_equals($authoritativeToken, $reqToken)) {
 				throw new WireException('Return token does not match stored checkout reference.');
 			}
 			$token = $authoritativeToken;
@@ -1642,8 +1647,8 @@ final class IyzicoGateway extends Wire implements
 		}
 
 		$expectedConversationId = trim((string) ($tx->responseData['conversationId'] ?? ''));
-		$reqConversationId = trim((string) ($requestData['conversationId'] ?? ''));
-		if ($expectedConversationId !== '' && $reqConversationId !== '' && $reqConversationId !== $expectedConversationId) {
+		$reqConversationId = trim(self::scalarFromArray($requestData, 'conversationId'));
+		if ($expectedConversationId !== '' && $reqConversationId !== '' && !hash_equals($expectedConversationId, $reqConversationId)) {
 			throw new WireException('Return conversationId does not match transaction reference.');
 		}
 
@@ -1970,7 +1975,7 @@ final class IyzicoGateway extends Wire implements
 		$parseCurrency = $explicitCurrency !== '' ? $explicitCurrency : 'TRY';
 
 		$amountMinor = 0;
-		if (isset($decoded['amount_minor'])) {
+		if (isset($decoded['amount_minor']) && is_numeric($decoded['amount_minor'])) {
 			$amountMinor = max(0, (int) $decoded['amount_minor']);
 		} elseif (isset($decoded['paidPrice']) || isset($decoded['price'])) {
 			$rawAmt = $decoded['paidPrice'] ?? $decoded['price'];
@@ -1987,7 +1992,7 @@ final class IyzicoGateway extends Wire implements
 			'external_subscription_id' => $subRef,
 			'external_customer_id' => $custRef,
 			'status' => $subStatus,
-			'plan_ref' => trim((string) ($decoded['pricingPlanReferenceCode'] ?? '')),
+			'plan_ref' => trim(self::scalarFromArray($decoded, 'pricingPlanReferenceCode')),
 			'current_period_start' => $this->normalizeTimestamp($decoded['current_period_start'] ?? $decoded['startDate'] ?? null),
 			'current_period_end' => $this->normalizeTimestamp($decoded['current_period_end'] ?? $decoded['endDate'] ?? null),
 			'trial_ends_at' => $this->normalizeTimestamp($decoded['trial_ends_at'] ?? $decoded['trialEndDate'] ?? null),
@@ -2013,7 +2018,7 @@ final class IyzicoGateway extends Wire implements
 			taxMinor: 0,
 			invoiceNumber: '',
 			invoicePdfUrl: '',
-			message: trim((string) ($decoded['message'] ?? '')),
+			message: trim(self::scalarFromArray($decoded, 'message')),
 			payload: $decoded,
 		);
 	}
@@ -2813,6 +2818,17 @@ final class IyzicoGateway extends Wire implements
 		}
 		$parts = parse_url($clean);
 		if (!is_array($parts) || isset($parts['user']) || isset($parts['pass'])) {
+			return '';
+		}
+		$host = strtolower(trim((string) ($parts['host'] ?? '')));
+		$isValidHost = preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/', $host) === 1;
+		$isIyzicoHost = $isValidHost && (
+			$host === 'iyzipay.com'
+			|| str_ends_with($host, '.iyzipay.com')
+			|| $host === 'iyzico.com'
+			|| str_ends_with($host, '.iyzico.com')
+		);
+		if (!$isIyzicoHost) {
 			return '';
 		}
 
